@@ -167,7 +167,6 @@ These projects were used as references for how Sony cameras communicate:
 - [easymcucourse/esp32_camera_remote](https://github.com/easymcucourse/esp32_camera_remote)
 - [gphoto/libgphoto2](https://github.com/gphoto/libgphoto2)
 
-The code was written with help from Claude by Anthropic.
 
 ## Disclaimer
 
