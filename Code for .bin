@@ -1,0 +1,1206 @@
+/*
+  SONY ZV-E10 TRAVEL TIMER for ESP32  (version 3)
+  ---------------------------------------------------------------------
+  The ESP32 makes one Wi-Fi network. The camera AND your phone both join it.
+  The ESP32 controls the camera with Sony's "PC Remote" (PTP/IP) protocol.
+
+  BOARD     : any ESP32 (ESP32, S2, S3, C3). No extra libraries needed.
+  PHONE     : join Wi-Fi "Sony-Timer", open http://192.168.4.1
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <math.h>
+#include <mutex>
+#include <vector>
+#include <functional>
+
+// ---------- Change these if you like ----------
+const char* WIFI_NAME = "Sony-Timer";
+const char* WIFI_PASS = "timelapse123";   // at least 8 characters
+#define WIFI_CHANNEL 6
+#define LED_PIN      2                    // on-board LED, -1 = none
+#define BUTTON_PIN   0                    // BOOT button = start/stop (9 on ESP32-C3)
+// ----------------------------------------------
+
+struct Config {
+  bool     video    = false;
+  double   interval = 5;     // seconds, start to start
+  uint32_t shots    = 300;   // photos or clips, 0 = until stopped
+  double   delayS   = 3;
+  double   expA     = 0;     // exposure in seconds, 0 = leave camera setting alone
+  double   expB     = 0;     // ramp to this exposure, 0 = no ramp
+  int      hdr      = 1;     // photos per interval: 1, 3 or 5
+  double   ev       = 2;     // HDR step in stops
+  double   clip     = 10;    // video clip length in seconds
+  double   fnum     = 0;     // aperture, 0 = leave alone, 1 = widest the lens allows
+  uint32_t iso      = 0;     // 0 = leave alone, 1 = Auto
+};
+
+struct CameraState {
+  uint32_t shutter = 0xFFFFFFFF, iso = 0, mode = 0;
+  uint16_t fnum = 0, focus = 0, saveTo = 0;
+  int      battery = -1, rec = 0;
+  bool     shutterWritable = false, saveWritable = false;
+  std::vector<uint32_t> speeds, isos;    // choices the camera offers, if it lists them
+};
+
+Config      cfg;
+Preferences prefs;
+WebServer   server(80);
+
+volatile bool     running = false, cmdStart = false, cmdStop = false, cmdTest = false, cmdApply = false;
+volatile bool     exposing = false;
+volatile uint32_t taken = 0, missed = 0;
+volatile uint64_t nextAt = 0;
+const char* volatile linkMsg = "Waiting for camera to join Wi-Fi";
+const char* volatile runMsg  = "Ready";
+const char* volatile warnMsg = "";
+
+uint64_t now64() { return (uint64_t)esp_timer_get_time() / 1000; }
+// ----- activity log, shown on the phone page -----
+struct LogLine { uint32_t at; const char* text; };
+LogLine    logLines[40];
+int        logCount = 0;
+std::mutex logLock;
+
+void note(const char* text) {
+  std::lock_guard<std::mutex> hold(logLock);
+  logLines[logCount++ % 40] = {(uint32_t)(now64() / 1000), text};
+  Serial.println(text);
+}
+
+void setLed(bool on) { if (LED_PIN >= 0) digitalWrite(LED_PIN, on); }
+
+// ================= CAMERA LINK (Sony PTP over Wi-Fi) =================
+
+enum : uint16_t {
+  PROP_FOCUS = 0x500A, PROP_MODE = 0x500E, PROP_FNUM = 0x5007, PROP_SHUTTER = 0xD20D,
+  PROP_BATTERY = 0xD218, PROP_REC_STATE = 0xD21D, PROP_ISO = 0xD21E, PROP_SAVE_TO = 0xD222,
+  BTN_HALF = 0xD2C1, BTN_FULL = 0xD2C2, BTN_MOVIE = 0xD2C8,
+  OP_SET = 0x9205, OP_CONTROL = 0x9207, OP_ALL_PROPS = 0x9209
+};
+
+
+CameraState          cam;
+std::mutex           camLock;
+WiFiClient           cmdSock, evtSock;
+volatile bool        linked = false;
+bool                 releasePending = false;
+uint32_t             transaction = 0;
+uint16_t             response = 0;
+uint8_t              guid[16];
+uint8_t*             buf = nullptr;
+size_t               bufSize = 0, dataLen = 0;
+uint64_t             busyUntil = 0;           // camera is exposing, leave it alone
+uint64_t             linkedAt = 0, propsAt = 0, nextTry = 0;
+volatile uint32_t    leases[6] = {0};    // addresses handed out to phone / camera
+volatile int         leasePos = 0;
+uint32_t             cameraIp = 0;
+
+uint16_t rd16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+void wr16(uint8_t* p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+void wr32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
+
+bool readBytes(WiFiClient& s, uint8_t* p, size_t n, uint32_t timeout) {
+  uint32_t t0 = millis();
+  while (n) {
+    int got = s.available() ? s.read(p, n) : 0;
+    if (got > 0) { p += got; n -= got; continue; }
+    if (!s.connected() && !s.available()) return false;
+    if (millis() - t0 > timeout) return false;
+    vTaskDelay(1);
+  }
+  return true;
+}
+
+bool skipBytes(WiFiClient& s, size_t n, uint32_t timeout) {
+  uint8_t junk[64];
+  while (n) {
+    size_t k = n < sizeof junk ? n : sizeof junk;
+    if (!readBytes(s, junk, k, timeout)) return false;
+    n -= k;
+  }
+  return true;
+}
+
+bool sendProbeReply(WiFiClient& s) {
+  uint8_t p[8];
+  wr32(p, 8); wr32(p + 4, 14);
+  return s.write(p, 8) == 8;
+}
+
+void dropLink(const char* why) {
+  cmdSock.stop();
+  evtSock.stop();
+  if (linked) note("Camera connection lost");
+  linked  = false;
+  linkMsg = why;
+  nextTry = now64() + 1500;
+}
+
+// One full command: optional parameters, optional outgoing data, optional reply data (into buf)
+bool ptp(uint16_t op, const uint32_t* params, int count, const uint8_t* out = nullptr, size_t outLen = 0,
+         uint32_t timeout = 4000) {
+  uint8_t p[64];
+  uint32_t id = transaction++;
+  size_t len = 18 + count * 4;
+  response = 0;
+  dataLen  = 0;
+
+  wr32(p, len); wr32(p + 4, 6); wr32(p + 8, out ? 2 : 1); wr16(p + 12, op); wr32(p + 14, id);
+  for (int i = 0; i < count; i++) wr32(p + 18 + i * 4, params[i]);
+  if (cmdSock.write(p, len) != len) return false;
+
+  if (out) {                               // start data, data, end data - in one packet
+    memset(p, 0, sizeof p);
+    wr32(p, 20); wr32(p + 4, 9); wr32(p + 8, id); wr32(p + 12, outLen);
+    wr32(p + 20, 12 + outLen); wr32(p + 24, 10); wr32(p + 28, id);
+    memcpy(p + 32, out, outLen);
+    uint8_t* e = p + 32 + outLen;
+    wr32(e, 12); wr32(e + 4, 12); wr32(e + 8, id);
+    size_t total = 32 + outLen + 12;
+    if (cmdSock.write(p, total) != total) return false;
+  }
+
+  for (;;) {
+    if (!readBytes(cmdSock, p, 8, timeout)) return false;
+    uint32_t n = rd32(p), type = rd32(p + 4);
+    if (n < 8) return false;
+    n -= 8;
+    if (type == 13) {                      // "are you alive?"
+      if (!skipBytes(cmdSock, n, timeout) || !sendProbeReply(cmdSock)) return false;
+    } else if (type == 9 && n == 12) {     // reply data is coming
+      if (!readBytes(cmdSock, p, 12, timeout)) return false;
+      uint32_t need = rd32(p + 4);
+      if (need > 60000) return false;
+      if (need > bufSize) {
+        uint8_t* b = (uint8_t*)realloc(buf, need + 512);
+        if (!b) return false;
+        buf = b; bufSize = need + 512;
+      }
+    } else if ((type == 10 || type == 12) && n >= 4) {
+      if (!readBytes(cmdSock, p, 4, timeout)) return false;
+      n -= 4;
+      if (dataLen + n > bufSize) return false;
+      if (n && !readBytes(cmdSock, buf + dataLen, n, timeout)) return false;
+      dataLen += n;
+    } else if (type == 7 && n >= 6 && n <= 26) {
+      if (!readBytes(cmdSock, p, n, timeout)) return false;
+      if (rd32(p + 2) != id) return false;
+      response = rd16(p);
+      return true;
+    } else return false;
+  }
+}
+
+// Runs a command on a live link. A network failure drops the link; a refusal does not.
+bool command(uint16_t op, const uint32_t* params, int count, const uint8_t* out = nullptr, size_t outLen = 0) {
+  if (!linked) return false;
+  if (!ptp(op, params, count, out, outLen)) { dropLink("Camera connection lost, reconnecting"); return false; }
+  return response == 0x2001;
+}
+
+bool button(uint16_t which, bool down) {
+  uint8_t v[2] = {(uint8_t)(down ? 2 : 1), 0};
+  uint32_t prop = which;
+  return command(OP_CONTROL, &prop, 1, v, 2);
+}
+
+// ----- reading camera settings -----
+
+int typeSize(uint16_t t) { return (t >= 1 && t <= 10) ? 1 << ((t - 1) / 2) : 0; }
+
+bool skipValue(size_t& at, uint16_t type) {
+  size_t n;
+  if (type == 0xFFFF) {                                   // text
+    if (at + 1 > dataLen) return false;
+    n = 1 + (size_t)buf[at] * 2;
+  } else if (type & 0x4000) {                             // array
+    int w = typeSize(type & 0x3FFF);
+    if (!w || at + 4 > dataLen) return false;
+    uint32_t c = rd32(buf + at);
+    if (c > dataLen) return false;
+    n = 4 + (size_t)c * w;
+  } else {
+    n = typeSize(type);
+    if (!n) return false;
+  }
+  if (at + n > dataLen) return false;
+  at += n;
+  return true;
+}
+
+uint32_t scalar(size_t at, uint16_t type) {
+  int w = typeSize(type);
+  return w == 1 ? buf[at] : w == 2 ? rd16(buf + at) : rd32(buf + at);
+}
+
+// Newer Sony bodies send two option lists per setting, older ones send one
+bool parseProps(int lists, CameraState& s) {
+  if (dataLen < 8) return false;
+  uint32_t count = rd32(buf);
+  size_t at = 8;
+  for (uint32_t i = 0; i < count; i++) {
+    if (at + 6 > dataLen) return false;
+    uint16_t code = rd16(buf + at), type = rd16(buf + at + 2);
+    bool writable = buf[at + 4] == 1 && buf[at + 5] == 1;
+    at += 6;
+    if (!skipValue(at, type)) return false;               // default value
+    size_t cur = at;
+    if (!skipValue(at, type)) return false;               // current value
+    uint32_t v = (type >= 1 && type <= 6) ? scalar(cur, type) : 0;
+    switch (code) {
+      case PROP_SHUTTER:   s.shutter = v; s.shutterWritable = writable; break;
+      case PROP_FNUM:      s.fnum = v; break;
+      case PROP_ISO:       s.iso = v; break;
+      case PROP_MODE:      s.mode = v; break;
+      case PROP_FOCUS:     s.focus = v; break;
+      case PROP_BATTERY:   s.battery = (int8_t)v; break;
+      case PROP_REC_STATE: s.rec = v; break;
+      case PROP_SAVE_TO:   s.saveTo = v; s.saveWritable = writable; break;
+    }
+    if (at >= dataLen) return false;
+    uint8_t form = buf[at++];
+    if (form == 1) {
+      for (int k = 0; k < 3; k++) if (!skipValue(at, type)) return false;
+    } else if (form == 2) {
+      for (int l = 0; l < lists; l++) {
+        if (at + 2 > dataLen) return false;
+        uint16_t c = rd16(buf + at);
+        at += 2;
+        for (int k = 0; k < c; k++) {
+          size_t here = at;
+          if (!skipValue(at, type)) return false;
+          if (l == 0 && code == PROP_SHUTTER && type == 6) s.speeds.push_back(rd32(buf + here));
+          if (l == 0 && code == PROP_ISO && type == 6) s.isos.push_back(rd32(buf + here));
+        }
+      }
+    } else if (form != 0) return false;
+  }
+  return at == dataLen;
+}
+
+bool refreshProps() {
+  uint32_t zero = 0;
+  propsAt = now64();
+  if (!command(OP_ALL_PROPS, &zero, 1)) return false;
+  for (int lists = 2; lists >= 1; lists--) {
+    CameraState s;
+    if (parseProps(lists, s)) {
+      std::lock_guard<std::mutex> hold(camLock);
+      cam = s;
+      return true;
+    }
+  }
+  Serial.println("Could not read camera settings");
+  return false;
+}
+
+// ----- connecting -----
+
+bool initPacket(WiFiClient& s, uint8_t* p, size_t len, size_t cap, uint32_t wait, uint32_t& type) {
+  if (s.write(p, len) != len) return false;
+  uint32_t t0 = millis();
+  for (;;) {
+    uint32_t spent = millis() - t0;
+    if (spent >= wait || !readBytes(s, p, 8, wait - spent)) return false;
+    uint32_t n = rd32(p);
+    type = rd32(p + 4);
+    if (n < 8 || n > cap || !readBytes(s, p + 8, n - 8, 3000)) return false;
+    if (type != 13) return true;
+    if (!sendProbeReply(s)) return false;
+  }
+}
+
+bool openCamera(uint32_t ip) {
+  static const char NAME[] = "ESP32 Timer";
+  uint8_t p[300];
+  uint32_t type = 0;
+
+  if (!cmdSock.connect(IPAddress(ip), 15740, 600)) return false;     // not the camera (probably the phone)
+  cmdSock.setNoDelay(true);
+
+  bool paired = prefs.getBool("paired", false);
+  linkMsg = paired ? "Connecting to camera" : "Camera found. Open its Pairing screen and press OK";
+  size_t len = 24 + sizeof NAME * 2 + 4;
+  memset(p, 0, sizeof p);
+  wr32(p, len); wr32(p + 4, 1);
+  memcpy(p + 8, guid, 16);
+  for (size_t i = 0; i < sizeof NAME; i++) p[24 + i * 2] = NAME[i];
+  wr32(p + len - 4, 0x00010000);
+  if (!initPacket(cmdSock, p, len, sizeof p, paired ? 10000 : 45000, type) || type != 2) {
+    if (type == 5) prefs.putBool("paired", false);
+    dropLink("Not paired. On camera: PC Remote Function > Pairing, then press OK");
+    nextTry = now64() + 5000;              // do not hammer the camera
+    return true;
+  }
+  uint32_t connection = rd32(p + 8);
+
+  bool ok = evtSock.connect(IPAddress(ip), 15740, 3000);
+  if (ok) {
+    evtSock.setNoDelay(true);
+    wr32(p, 12); wr32(p + 4, 3); wr32(p + 8, connection);
+    ok = initPacket(evtSock, p, 12, sizeof p, 5000, type) && type == 4;
+  }
+  transaction = 2;
+  const uint32_t one[1] = {1}, v300[1] = {300};
+  const uint32_t s1[3] = {1, 0, 0}, s2[3] = {2, 0, 0}, s3[3] = {3, 0, 0};
+  struct { uint16_t op; const uint32_t* a; int n; } steps[] = {
+    {0x1002, one, 1}, {0x9201, s1, 3}, {0x9201, s2, 3}, {0x9202, v300, 1}, {0x9201, s3, 3}, {0x9202, v300, 1}};
+  for (auto& s : steps) {
+    if (!ok) break;
+    ok = ptp(s.op, s.a, s.n) && response == 0x2001;
+    if (!ok) Serial.printf("Setup step 0x%04x failed, response 0x%04x\n", s.op, response);
+  }
+  if (!ok) { dropLink("Camera refused the connection, retrying"); return true; }
+
+  linked   = true;
+  linkedAt = now64();
+  cameraIp = ip;
+  if (!paired) prefs.putBool("paired", true);
+  if (!refreshProps()) { if (linked) dropLink("Could not read camera, retrying"); return true; }
+
+  // A shutter left held by a dropped connection is let go here
+  if (releasePending) { button(BTN_FULL, false); button(BTN_HALF, false); releasePending = false; }
+  // Photos must go to the memory card, otherwise the camera waits for a PC to collect them
+  if (linked && cam.saveWritable && cam.saveTo != 0x10) {
+    uint8_t v[2] = {0x10, 0};
+    uint32_t prop = PROP_SAVE_TO;
+    command(OP_SET, &prop, 1, v, 2);
+  }
+  if (linked) { linkMsg = "Camera connected"; note("Camera connected"); }
+  return true;
+}
+
+void tryConnect() {
+  uint32_t list[7];
+  int n = 0;
+  if (cameraIp) list[n++] = cameraIp;
+  for (int i = 0; i < 6; i++) {
+    uint32_t ip = leases[i];
+    if (ip && ip != cameraIp) list[n++] = ip;
+  }
+  for (int i = 0; i < n && !linked; i++) if (openCamera(list[i])) break;
+  if (!linked && nextTry <= now64()) {
+    linkMsg = "Waiting for camera to join Wi-Fi";
+    nextTry = now64() + 1500;
+  }
+}
+
+// Reads and discards camera notifications, answers its "alive?" checks
+void drainEvents() {
+  uint8_t p[8];
+  while (linked && evtSock.available() >= 8) {
+    if (!readBytes(evtSock, p, 8, 500)) { dropLink("Camera connection lost, reconnecting"); return; }
+    uint32_t n = rd32(p), type = rd32(p + 4);
+    if (n < 8 || n > 512 || !skipBytes(evtSock, n - 8, 500)) { dropLink("Camera connection lost, reconnecting"); return; }
+    if (type == 13) sendProbeReply(evtSock);
+  }
+  if (linked && !evtSock.connected()) dropLink("Camera connection lost, reconnecting");
+}
+
+// Keeps everything alive while waiting. "spare" = milliseconds free before something is due.
+void service(int64_t spare) {
+  if (linked) {
+    drainEvents();
+    if (linked && spare > 1200 && !exposing && now64() > busyUntil && now64() - propsAt > 2000) refreshProps();
+  } else if (now64() >= nextTry && spare > 700) {
+    tryConnect();
+  }
+}
+
+// Waits until a moment in time. Returns false if Stop was pressed.
+bool waitUntil(uint64_t t) {
+  for (;;) {
+    if (cmdStop) return false;
+    int64_t left = (int64_t)(t - now64());
+    if (left <= 0) return true;
+    service(left);
+    left = (int64_t)(t - now64());
+    if (left > 0) vTaskDelay(pdMS_TO_TICKS(left > 5 ? 5 : 1));
+  }
+}
+
+// ================= EXPOSURE =================
+
+const uint32_t BULB = 0;
+#define FR(n, d) (((uint32_t)(n) << 16) | (d))
+const uint32_t STANDARD[] = {
+  FR(300,10), FR(250,10), FR(200,10), FR(150,10), FR(130,10), FR(100,10), FR(80,10), FR(60,10), FR(50,10), FR(40,10),
+  FR(32,10), FR(25,10), FR(20,10), FR(16,10), FR(13,10), FR(10,10), FR(8,10), FR(6,10), FR(5,10), FR(4,10),
+  FR(1,3), FR(1,4), FR(1,5), FR(1,6), FR(1,8), FR(1,10), FR(1,13), FR(1,15), FR(1,20), FR(1,25), FR(1,30), FR(1,40),
+  FR(1,50), FR(1,60), FR(1,80), FR(1,100), FR(1,125), FR(1,160), FR(1,200), FR(1,250), FR(1,320), FR(1,400), FR(1,500),
+  FR(1,640), FR(1,800), FR(1,1000), FR(1,1250), FR(1,1600), FR(1,2000), FR(1,2500), FR(1,3200), FR(1,4000)};
+
+// Seconds for a camera shutter value. 0 = BULB, -1 = unknown
+double speedSeconds(uint32_t v) {
+  if (v == BULB) return 0;
+  if (v == 0xFFFFFFFF || !(v & 0xFFFF) || !(v >> 16)) return -1;
+  return (double)(v >> 16) / (v & 0xFFFF);
+}
+
+uint32_t nearestSpeed(double sec) {
+  if (sec > 32) return BULB;
+  uint32_t best = STANDARD[0];
+  double   err  = 1e9;
+  auto test = [&](uint32_t v) {
+    double s = speedSeconds(v);
+    if (s <= 0) return;
+    double e = fabs(log2(s / sec));
+    if (e < err) { err = e; best = v; }
+  };
+  if (cam.speeds.size() > 5) for (uint32_t v : cam.speeds) test(v);
+  else for (uint32_t v : STANDARD) test(v);
+  return best;
+}
+
+bool speedIs(uint32_t target) {
+  if (target == BULB) return cam.shutter == BULB;
+  double have = speedSeconds(cam.shutter);
+  return have > 0 && fabs(log2(have / speedSeconds(target))) < 0.17;
+}
+
+int  directWorks = 0;     // 0 = not known yet, 1 = yes, -1 = camera only takes single steps
+int  slowerStep  = -1;    // which direction makes the shutter slower, learned while running
+
+bool setShutter(double sec) {
+  uint32_t target = nearestSpeed(sec), prop = PROP_SHUTTER;
+  if (!linked) return false;
+  if (speedIs(target)) return true;
+
+  if (directWorks >= 0) {
+    for (int attempt = 0; attempt < 3 && linked && !cmdStop; attempt++) {
+      uint8_t v[4];
+      wr32(v, target);
+      bool ok = command(OP_SET, &prop, 1, v, 4);
+      for (int i = 0; ok && i < 6 && linked; i++) {
+        vTaskDelay(pdMS_TO_TICKS(60));
+        if (refreshProps() && speedIs(target)) { directWorks = 1; return true; }
+      }
+      vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    if (directWorks == 1 || !linked) return false;
+  }
+
+  // Fallback: press "one step slower / faster" until it matches
+  auto order = [](uint32_t v) { double s = speedSeconds(v); return s == 0 ? 100.0 : s; };
+  int stuck = 0;
+  for (int i = 0; i < 70 && linked && stuck < 4 && !cmdStop; i++) {
+    if (speedIs(target)) { directWorks = -1; return true; }
+    double before = order(cam.shutter);
+    bool   slower = order(target) > before;
+    uint8_t v = (uint8_t)(int8_t)(slower ? slowerStep : -slowerStep);
+    command(OP_CONTROL, &prop, 1, &v, 1);
+    double after = before;
+    for (int k = 0; k < 6 && after == before && linked; k++) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+      if (refreshProps()) after = order(cam.shutter);
+    }
+    if (after == before) stuck++;
+    else { stuck = 0; if ((after > before) != slower) slowerStep = -slowerStep; }
+  }
+  return linked && speedIs(target);
+}
+
+// Sets a value directly and checks that the camera really took it
+bool setDirect(uint32_t prop, uint32_t value, int width, std::function<bool()> done) {
+  for (int attempt = 0; attempt < 2 && linked && !cmdStop; attempt++) {
+    if (done()) return true;
+    uint8_t v[4];
+    wr32(v, value);
+    bool ok = command(OP_SET, &prop, 1, v, width);
+    for (int i = 0; ok && i < 6 && linked; i++) {
+      vTaskDelay(pdMS_TO_TICKS(60));
+      if (refreshProps() && done()) return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  return false;
+}
+
+bool setIso(uint32_t iso) {
+  uint32_t target = iso == 1 ? 0xFFFFFF : iso;
+  if (iso > 1 && cam.isos.size() > 3) {                      // nearest value the camera offers
+    double err = 1e9;
+    uint32_t best = target;
+    for (uint32_t v : cam.isos) {
+      if (!v || v > 0xFFFFF) continue;                       // skip Auto and extended values
+      double e = fabs(log2((double)v / iso));
+      if (e < err) { err = e; best = v; }
+    }
+    target = best;
+  }
+  return setDirect(PROP_ISO, target, 4, [target] { return cam.iso == target; });
+}
+
+int openStep = -1;        // which direction opens the aperture, learned while running
+
+bool setAperture(double f) {
+  if (cam.fnum < 50 || cam.fnum > 9000) return true;         // manual lens, set it by hand
+  bool     widest = f <= 1;
+  uint16_t target = widest ? 100 : (uint16_t)round(f * 100);
+  auto near = [target] { return fabs(log2((double)cam.fnum / target)) < 0.1; };
+  if (!widest && setDirect(PROP_FNUM, target, 2, near)) return true;
+
+  uint32_t prop = PROP_FNUM;                                 // one step at a time
+  int  stuck = 0, turns = 0;
+  for (int i = 0; i < 45 && linked && stuck < 2 && turns < 3 && !cmdStop; i++) {
+    if (!widest && near()) return true;
+    uint16_t before = cam.fnum;
+    bool     open   = before > target;
+    uint8_t  v = (uint8_t)(int8_t)(open ? openStep : -openStep);
+    command(OP_CONTROL, &prop, 1, &v, 1);
+    for (int k = 0; k < 6 && cam.fnum == before && linked; k++) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+      refreshProps();
+    }
+    if (cam.fnum == before) {
+      stuck++;
+    } else {
+      stuck = 0;
+      if ((cam.fnum < before) != open) { openStep = -openStep; turns++; }
+    }
+    if (stuck == 2 && turns == 0 && i < 3) { stuck = 0; turns = 1; openStep = -openStep; }   // maybe the wrong way
+  }
+  return linked && (widest || near() || cam.fnum > target);  // lens may not open that far
+}
+
+void applyExposure() {
+  if (cfg.iso && linked && !setIso(cfg.iso))          { warnMsg = "ISO was not changed. Set it on the camera"; note("Could not set ISO"); }
+  if (cfg.fnum > 0 && linked && !setAperture(cfg.fnum)) { warnMsg = "Aperture was not changed. Use M mode or set it on the camera"; note("Could not set aperture"); }
+}
+
+void releaseShutter() {
+  bool a = button(BTN_FULL, false);
+  bool b = button(BTN_HALF, false);
+  releasePending = !(a && b) && !linked;       // finished on reconnect if the link dropped
+}
+
+// Takes one photo. sec = exposure time wanted, 0 = whatever the camera is set to.
+bool takePhoto(double sec, bool waitForEnd) {
+  if (!linked) return false;
+  bool   bulb = cam.shutter == BULB;
+  double real = bulb ? sec : speedSeconds(cam.shutter);
+  if (real < 0) real = sec;
+
+  if (!button(BTN_HALF, true)) { releaseShutter(); return false; }
+  if (cam.focus != 1) vTaskDelay(pdMS_TO_TICKS(600));        // autofocus needs a moment
+  if (!button(BTN_FULL, true)) { releaseShutter(); return false; }
+  uint64_t start = now64();
+  exposing = true;
+  setLed(true);
+  uint64_t hold = bulb ? (uint64_t)(real * 1000) : 120;
+  waitUntil(start + hold);                                   // Stop ends a bulb exposure early
+  releaseShutter();
+  busyUntil = start + (uint64_t)((real > 0 ? real : 0) * 1000) + 300;
+  if (waitForEnd) waitUntil(start + (uint64_t)(real * 1000) + 350);
+  setLed(false);
+  exposing = false;
+  return true;
+}
+
+// ================= PROGRAMS =================
+
+String   runText;                 // settings of the running shoot
+uint32_t resumeAt = 0;            // photos already done when continuing an interrupted shoot
+uint64_t savedAt  = 0;
+
+// Remembers progress about once a minute, so a power cut does not lose the shoot
+void saveProgress(uint32_t done) {
+  if (now64() - savedAt < 60000 && savedAt) return;
+  savedAt = now64();
+  prefs.putString("run", String((unsigned)done) + "|" + runText);
+}
+
+double rampExposure(uint32_t i) {
+  if (cfg.expB <= 0 || cfg.shots < 2) return cfg.expA;
+  double k = (double)i / (cfg.shots - 1);
+  return cfg.expA * pow(cfg.expB / cfg.expA, k > 1 ? 1 : k);
+}
+
+double bracket(double base, int b) {      // order: normal, darker, brighter, darker, brighter
+  int step = (b + 1) / 2;
+  return base * pow(2, (b % 2 ? -step : step) * cfg.ev);
+}
+
+void runPhotos(uint32_t shots, uint32_t from) {
+  applyExposure();
+  uint64_t first = now64() + (uint64_t)(cfg.delayS * 1000);
+  uint64_t warm  = linkedAt + 3000;       // the ZV-E10 ignores the shutter for ~3 s after connecting
+  if (first < warm) first = warm;
+  uint64_t step  = (uint64_t)(cfg.interval * 1000);
+  bool     sets  = cfg.expA > 0;
+  double   base  = sets ? cfg.expA : speedSeconds(cam.shutter);
+  bool     plain = !sets && cfg.hdr == 1;
+
+  for (uint32_t i = from; shots == 0 || i < shots; i++) {
+    uint64_t due = first + (uint64_t)(i - from) * step;
+    nextAt = due;
+    if (now64() > due + step / 2 && i > from) { missed++; continue; }      // fell behind, keep the rhythm
+
+    double exposure = plain ? 0 : (sets ? rampExposure(i) : base);
+    if (!plain) setShutter(bracket(exposure, 0));                   // set early so the shot is on time
+    if (!waitUntil(due)) break;
+
+    bool ok = true;
+    for (int b = 0; b < cfg.hdr && ok && !cmdStop; b++) {
+      if (!plain) ok = setShutter(bracket(exposure, b));
+      if (ok) ok = takePhoto(plain ? 0 : bracket(exposure, b), !plain);
+    }
+    if (ok) taken++; else if (!cmdStop) { missed++; note("Photo missed"); }
+    if (cmdStop) break;
+    if (shots != 1) saveProgress(i + 1);
+  }
+  if (cfg.hdr > 1 && linked) {                                      // leave the camera as it was
+    bool stopped = cmdStop;
+    cmdStop = false;
+    setShutter(base);
+    cmdStop = stopped;
+  }
+}
+
+bool record(bool on) {
+  for (int attempt = 0; attempt < 4; attempt++) {
+    if (!linked) { if (now64() >= nextTry) tryConnect(); vTaskDelay(pdMS_TO_TICKS(300)); }
+    if (linked && refreshProps() && (cam.rec == 1) == on) return true;
+    button(BTN_MOVIE, on);
+    for (int i = 0; i < 10 && linked; i++) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (refreshProps() && (cam.rec == 1) == on) return true;
+    }
+    if (on && attempt == 1) break;
+  }
+  return false;
+}
+
+void runVideo(uint32_t from) {
+  uint64_t first = now64() + (uint64_t)(cfg.delayS * 1000);
+  uint64_t step  = (uint64_t)(cfg.interval * 1000);
+  for (uint32_t i = from; cfg.shots == 0 || i < cfg.shots; i++) {
+    uint64_t due = first + (uint64_t)(i - from) * step;
+    nextAt = due;
+    if (now64() > due + step / 2 && i > from) { missed++; continue; }
+    if (!waitUntil(due)) break;
+    if (record(true)) {
+      exposing = true;
+      setLed(true);
+      waitUntil(now64() + (uint64_t)(cfg.clip * 1000));
+      if (!record(false)) runMsg = "Could not stop recording. Check the camera!";
+      setLed(false);
+      exposing = false;
+      taken++;
+    } else {
+      missed++;
+      runMsg = "Camera did not start recording. Set it to Movie mode";
+    }
+    if (cmdStop) break;
+    saveProgress(i + 1);
+  }
+}
+
+void cameraTask(void*) {
+  for (;;) {
+    if (cmdApply) {
+      cmdApply = cmdStop = false;
+      applyExposure();
+      if (cfg.expA > 0 && !setShutter(cfg.expA)) warnMsg = "Shutter was not changed. Use M mode";
+      runMsg  = "Sent to camera";
+      running = false;
+    }
+
+    if (cmdStart || cmdTest) {
+      bool test = !cmdStart;
+      uint32_t from = resumeAt;
+      cmdStart = cmdTest = cmdStop = false;
+      resumeAt = 0;
+      savedAt  = 0;
+      taken    = from;
+      missed   = 0;
+      runMsg   = "Waiting for camera";
+      running  = true;
+      uint64_t giveUp = now64() + 120000;                    // after a restart the camera needs time to rejoin
+      while (!linked && !cmdStop && now64() < giveUp) { service(1000000); vTaskDelay(pdMS_TO_TICKS(20)); }
+      runMsg   = "Running";
+      if (test) {
+        Config keep = cfg;
+        cfg.delayS = 0; cfg.expB = 0;
+        runPhotos(1, 0);
+        cfg = keep;
+      } else {
+        note(from ? "Shoot continued" : "Shoot started");
+        if (cfg.video) runVideo(from); else runPhotos(cfg.shots, from);
+        prefs.remove("run");
+        note(cmdStop ? "Shoot stopped by you" : "Shoot finished");
+      }
+      if (!strcmp(runMsg, "Running")) runMsg = cmdStop ? "Stopped" : missed ? "Finished, some shots missed" : "Finished";
+      running = exposing = false;
+      cmdStop = false;
+    }
+    service(1000000);
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// ================= SETTINGS =================
+
+// Settings travel as text such as "m=0&i=5&n=300", the same format for running and saving
+double field(const String& s, const char* key, double fallback) {
+  String k = String("&") + key + "=";
+  String all = String("&") + s;
+  int at = all.indexOf(k);
+  if (at < 0) return fallback;
+  return atof(all.c_str() + at + k.length());
+}
+
+bool cleanText(const String& s, size_t maxLen, const char* extra) {
+  if (s.length() > maxLen) return false;
+  for (size_t i = 0; i < s.length(); i++) if (!isalnum((uint8_t)s[i]) && !strchr(extra, s[i])) return false;
+  return true;
+}
+
+const char* readConfig(const String& s, Config& c) {
+  c.video    = field(s, "m", 0) == 1;
+  c.interval = field(s, "i", 5);
+  double n   = field(s, "n", 300);
+  c.delayS   = field(s, "d", 3);
+  c.expA     = field(s, "a", 0);
+  c.expB     = field(s, "b", 0);
+  c.hdr      = (int)field(s, "h", 1);
+  c.ev       = field(s, "e", 2);
+  c.clip     = field(s, "c", 10);
+  c.fnum     = field(s, "f", 0);
+  double iso = field(s, "s", 0);
+  if (!(c.interval >= 1 && c.interval <= 86400)) return "Interval must be at least 1 second";
+  if (!(n >= 0 && n <= 1000000))                 return "Check the number of shots";
+  if (!(c.delayS >= 0 && c.delayS <= 86400))     return "Check the start delay";
+  c.shots = (uint32_t)n;
+  if (!(iso >= 0 && iso <= 102400))              return "Check the ISO";
+  c.iso = (uint32_t)iso;
+  if (!(c.fnum >= 0 && c.fnum <= 64))            return "Check the aperture";
+  if (c.video) {
+    if (!(c.clip >= 1 && c.clip <= 86400))       return "Clip length must be at least 1 second";
+    if (c.shots != 1 && c.interval < c.clip + 4) return "Interval must be at least 4 seconds longer than the clip";
+    return nullptr;
+  }
+  if (!(c.expA >= 0 && c.expA <= 3600) || !(c.expB >= 0 && c.expB <= 3600)) return "Check the exposure time";
+  if ((c.expA > 0 && c.expA < 0.0002) || (c.expB > 0 && c.expB < 0.0002))   return "Fastest shutter is 1/4000";
+  if (c.expB > 0 && c.expA <= 0)                 return "Ramping needs a start exposure";
+  if (c.expB > 0 && c.shots < 2)                 return "Ramping needs a fixed number of shots";
+  if (c.hdr != 1 && c.hdr != 3 && c.hdr != 5)    return "Check the HDR setting";
+  if (!(c.ev >= 0.3 && c.ev <= 4))               return "Check the HDR step";
+  return nullptr;
+}
+
+const char* checkAgainstCamera(const Config& c) {
+  if (!linked) return "Camera is not connected yet";
+  if (c.video) return nullptr;
+  bool sets = c.expA > 0 || c.hdr > 1;
+  if (sets && !cam.shutterWritable)       return "Set the camera to M (manual) mode so shutter speed can be changed";
+  double base = c.expA > 0 ? c.expA : speedSeconds(cam.shutter);
+  if (base <= 0 && cam.shutter == BULB)   return "Camera is on BULB. Enter an exposure time";
+  if (base < 0 && sets)                   return "Cannot read the shutter speed. Use M mode";
+  if (base < 0) return nullptr;
+  double longest = c.expB > base ? c.expB : base, total = 0;
+  for (int b = 0; b < c.hdr; b++) {
+    int k = (b + 1) / 2;
+    total += longest * pow(2, (b % 2 ? -k : k) * c.ev) + (sets ? 1.0 : 0.3);
+  }
+  if (c.shots != 1 && total > c.interval) {
+    static char msg[90];
+    snprintf(msg, sizeof msg, "Interval is too short. These exposures need about %d seconds", (int)ceil(total));
+    return msg;
+  }
+  return nullptr;
+}
+
+// ================= PHONE PAGE =================
+
+const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sony Timer</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0 auto;max-width:460px;padding:14px 16px 120px;background:#101214;color:#eceef0;font:16px system-ui,sans-serif}
+#cam{padding:12px 14px;border-radius:12px;background:#46320f}#cam.ok{background:#153a27}
+#info{font-size:14px;opacity:.85;margin-top:4px}#info:empty,#warn:empty,#hint:empty{display:none}
+#big{font-size:46px;font-weight:700;text-align:center;margin-top:14px;font-variant-numeric:tabular-nums}
+#sub{text-align:center;color:#a9b1b8;min-height:24px;margin-bottom:10px}
+#warn{color:#ffcf8a;text-align:center;margin-bottom:10px}
+#hint{background:#1a1e21;border-radius:10px;padding:10px 12px;margin:10px 0;font-size:14px;color:#c8ced3}
+.row{display:flex;gap:8px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+button{font:inherit;color:inherit;border:0;border-radius:10px;background:#272c31;padding:12px 8px}
+.grid button{font-size:15px;min-height:46px}.grid .on{outline:2px solid #d4581a}
+button:disabled,input:disabled,select:disabled{opacity:.45}
+.tab,.w{flex:1}.tab.on{background:#e8eaec;color:#101214;font-weight:600}
+label{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid #23282c}
+small{display:block;color:#98a1a9;font-size:13px}
+input,select{width:126px;flex:none;padding:10px;font:inherit;font-size:17px;border-radius:9px;border:1px solid #3a4147;background:#1a1e21;color:#fff;text-align:right;color-scheme:dark}
+.wide{width:62%;text-align:left}input[type=range]{width:100%;padding:0;margin:10px 0;accent-color:#d4581a}
+#calc{color:#a9b1b8;text-align:center;margin:16px 0}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:12px 16px 18px;background:#101214;border-top:1px solid #23282c}
+#bar>div{max-width:428px;margin:auto;display:flex;gap:10px}#bar button{padding:14px}
+#go{flex:1;background:#d4581a;color:#fff;font-weight:700;font-size:18px}#go.stop{background:#b3261e}
+#err{color:#ffb4a8;text-align:center;max-width:428px;margin:0 auto 8px}#err:empty{display:none}
+.v1 .p,.v0 .q,.v2 .p,.v2 .q,.v2 .z,body:not(.v2) .s{display:none!important}
+h2{font-size:14px;font-weight:600;color:#98a1a9;margin:18px 0 0}
+table{width:100%;border-collapse:collapse;font-size:15px}td{padding:7px 0;border-bottom:1px solid #23282c}td+td{text-align:right}.dim{opacity:.45}
+.fact{padding:12px 14px;border-radius:12px;background:#1a1e21;margin:12px 0;line-height:1.5}.fact b{font-size:18px}
+#log{font-size:13px;color:#a9b1b8;line-height:1.6}#log:empty{display:none}
+#red{position:fixed;inset:0;background:#f00;mix-blend-mode:multiply;pointer-events:none;z-index:9;display:none}.night #red{display:block}.night #go,.night #go.stop{background:#4a4a4a}
+</style></head><body class="v0"><div id="red"></div>
+<div id="cam"><span id="msg">Loading</span><div id="info"></div></div>
+<div id="big">0</div><div id="sub"></div><div id="warn"></div>
+<div class="row" id="resume" style="display:none"><button class="w" id="cont"></button><button id="forget">Discard</button></div>
+<div class="row"><button class="tab" id="t0">Photo</button><button class="tab" id="t1">Video</button><button class="tab" id="t2">Stars</button></div>
+
+<div class="p"><h2>What are you shooting?</h2><div class="grid" id="pre"></div></div>
+<div id="hint" class="z"></div>
+<label class="z"><span>Interval<small>seconds, start to start</small></span><input id="i" inputmode="decimal"></label>
+<label class="z"><span><span class="p">Photos</span><span class="q">Clips</span><small>0 = until stopped</small></span><input id="n" inputmode="numeric"></label>
+<label class="q"><span>Clip length<small>seconds</small></span><input id="c" inputmode="decimal"></label>
+<label class="z"><span>Start delay<small>seconds</small></span><input id="d" inputmode="decimal"></label>
+<label class="z"><span>Or start at<small>clock time. Empty = use delay</small></span><input id="at" type="time"></label>
+<label class="p"><span>Shutter<small>1/125 or 20. Empty = camera setting</small></span><input id="a" placeholder="camera"></label>
+<label class="p"><span>Aperture<small>set from here, or leave to camera</small></span><select id="f"></select></label>
+<label class="p"><span>ISO<small>set from here, or leave to camera</small></span><select id="s"></select></label>
+<label class="p"><span>Ramp shutter to<small>slowly change to this. Empty = off</small></span><input id="b" placeholder="off"></label>
+<label class="p"><span>HDR<small>photos at each interval</small></span><select id="h"><option value="1">Off</option><option value="3">3 photos</option><option value="5">5 photos</option></select></label>
+<label class="p" id="evr"><span>HDR step<small>stops between photos</small></span><select id="e"><option>1</option><option>2</option><option>3</option></select></label>
+<div id="calc" class="z"></div>
+<div class="row p"><button class="w" id="apply">Send exposure to camera</button><button class="w" id="save">Save as preset</button></div>
+
+<div class="s">
+<label>State<select id="st" class="wide"></select></label>
+<label>Place<select id="pl" class="wide"></select></label>
+<label>Night of<input id="day" type="date" class="wide"></label>
+<label><span>Lens<small>focal length in mm</small></span><input id="mm" inputmode="decimal" value="16"></label>
+<div class="fact" id="verdict"></div>
+<div class="row"><button class="w" id="goAstro">Set up Milky Way shoot</button><button class="w" id="goTrail">Set up star trails</button></div>
+<h2>Sky at <span id="clock"></span></h2><input type="range" id="tm" min="0" max="100" value="50">
+<svg id="dome" viewBox="-116 -116 232 232" style="width:100%"></svg>
+<small style="text-align:center">Outer ring is the horizon, centre is straight up. Turn so the direction you want faces you.</small>
+<table id="sky"></table>
+<h2>Next good Milky Way nights here</h2><div id="next" class="fact">Working it out</div></div>
+
+<div class="row"><button class="w" id="night">Red night screen</button><button class="w" id="act">Activity log</button></div><div id="log"></div>
+<div id="bar"><div id="err"></div><div><button id="test" class="p">Test shot</button><button id="go">Start</button></div></div>
+<script>
+const G=[["Andaman and Nicobar","Port Blair~11.67~92.74|Havelock (Swaraj Dweep)~12.01~92.98|Neil Island~11.83~93.05|Diglipur~13.27~93"],["Andhra Pradesh","Visakhapatnam~17.69~83.22|Vijayawada~16.51~80.63|Tirupati~13.63~79.42|Araku Valley~18.33~82.87|Gandikota~14.81~78.29|Lepakshi~13.8~77.61|Lambasingi~17.82~82.49"],["Arunachal Pradesh","Itanagar~27.09~93.61|Tawang~27.59~91.86|Ziro~27.59~93.83|Mechuka~28.6~94.13|Dirang~27.36~92.24|Sela Pass~27.5~92.1|Pasighat~28.07~95.33|Dong~28.17~97.04"],["Assam","Guwahati~26.14~91.74|Kaziranga~26.58~93.17|Majuli~26.95~94.17|Jorhat~26.75~94.2|Silchar~24.82~92.8|Haflong~25.17~93.02"],["Bihar","Patna~25.59~85.14|Bodh Gaya~24.7~84.99|Rajgir~25.03~85.42|Nalanda~25.14~85.44|Valmiki Nagar~27.43~83.9"],["Chandigarh","Chandigarh~30.74~76.79"],["Chhattisgarh","Raipur~21.25~81.63|Jagdalpur (Bastar)~19.07~82.03|Chitrakote Falls~19.21~81.7|Mainpat~22.82~83.28|Bilaspur~22.08~82.15"],["Dadra Nagar Haveli, Daman and Diu","Daman~20.41~72.83|Diu~20.71~70.98|Silvassa~20.27~73.01"],["Delhi","New Delhi~28.61~77.21"],["Goa","Panaji~15.5~73.83|Palolem~15.01~74.02|Anjuna~15.57~73.74|Dudhsagar Falls~15.31~74.31|Arambol~15.69~73.7"],["Gujarat","Ahmedabad~23.02~72.57|Rann of Kutch (Dhordo)~23.83~69.66|Dholavira~23.89~70.21|Bhuj~23.24~69.67|Gir (Sasan)~21.17~70.6|Dwarka~22.24~68.97|Somnath~20.89~70.4|Mandvi~22.83~69.35|Vadodara~22.31~73.18|Surat~21.17~72.83|Statue of Unity~21.84~73.72|Saputara~20.58~73.75"],["Haryana","Gurugram~28.46~77.03|Morni Hills~30.7~77.08|Kurukshetra~29.97~76.85|Faridabad~28.41~77.31"],["Himachal Pradesh","Shimla~31.1~77.17|Manali~32.24~77.19|Kaza (Spiti)~32.23~78.07|Key Monastery (Spiti)~32.3~78.01|Langza (Spiti)~32.27~78.08|Hikkim (Spiti)~32.24~78.1|Mudh, Pin Valley~31.96~78.03|Tabo (Spiti)~32.09~78.38|Nako~31.88~78.63|Chandratal~32.48~77.61|Losar (Spiti)~32.44~77.75|Kalpa~31.54~78.25|Chitkul~31.35~78.44|Sangla~31.42~78.26|Keylong~32.57~77.03|Jispa~32.64~77.17|Dharamshala~32.22~76.32|Triund~32.26~76.35|Bir Billing~32.04~76.72|Dalhousie~32.54~75.97|Khajjiar~32.55~76.06|Tirthan Valley~31.64~77.4|Jibhi~31.59~77.35|Kasol~32.01~77.31|Barot~32.04~76.85|Prashar Lake~31.75~77.1|Narkanda~31.26~77.46|Kasauli~30.9~76.96"],["Jammu and Kashmir","Srinagar~34.08~74.8|Gulmarg~34.05~74.38|Pahalgam~34.01~75.32|Sonamarg~34.3~75.29|Gurez~34.63~74.83|Doodhpathri~33.86~74.57|Jammu~32.73~74.86|Patnitop~33.09~75.33|Bhaderwah~32.98~75.71|Bangus Valley~34.37~74.02"],["Jharkhand","Ranchi~23.35~85.33|Netarhat~23.48~84.27|Deoghar~24.48~86.7|Jamshedpur~22.8~86.2|Parasnath~23.96~86.13"],["Karnataka","Bengaluru~12.97~77.59|Hampi~15.34~76.46|Coorg (Madikeri)~12.42~75.74|Chikkamagaluru~13.32~75.77|Gokarna~14.55~74.32|Mysuru~12.3~76.64|Badami~15.92~75.68|Agumbe~13.5~75.09|Udupi~13.34~74.75|Kabini~11.94~76.35|Nandi Hills~13.37~77.68|Jog Falls~14.23~74.81|Dandeli~15.25~74.62|Sakleshpur~12.94~75.78|Mangaluru~12.91~74.86"],["Kerala","Kochi~9.97~76.28|Munnar~10.09~77.06|Alappuzha~9.49~76.33|Wayanad (Kalpetta)~11.61~76.08|Varkala~8.73~76.71|Thekkady~9.6~77.17|Thiruvananthapuram~8.52~76.94|Kozhikode~11.26~75.78|Vagamon~9.69~76.91|Athirappilly~10.29~76.57|Bekal~12.39~75.03|Kovalam~8.4~76.98"],["Ladakh","Leh~34.16~77.58|Hanle (dark sky reserve)~32.78~78.98|Pangong (Spangmik)~33.91~78.46|Nubra (Hunder)~34.58~77.48|Diskit~34.54~77.56|Turtuk~34.85~76.83|Tso Moriri (Korzok)~32.97~78.25|Tso Kar~33.32~78|Khardung La~34.28~77.6|Umling La~32.7~79.28|Lamayuru~34.28~76.77|Kargil~34.56~76.13|Zanskar (Padum)~33.46~76.88|Phugtal~33.27~77.18|Drass~34.43~75.76|Sarchu~32.91~77.58|Chushul~33.6~78.65"],["Lakshadweep","Kavaratti~10.57~72.64|Agatti~10.85~72.19|Bangaram~10.94~72.29|Minicoy~8.28~73.05"],["Madhya Pradesh","Bhopal~23.26~77.41|Indore~22.72~75.86|Khajuraho~24.85~79.93|Orchha~25.35~78.64|Pachmarhi~22.47~78.43|Kanha~22.28~80.63|Bandhavgarh~23.7~81.03|Pench~21.7~79.3|Jabalpur (Bhedaghat)~23.13~79.8|Gwalior~26.22~78.18|Mandu~22.33~75.4|Ujjain~23.18~75.78|Panna~24.72~80.19"],["Maharashtra","Mumbai~19.08~72.88|Pune~18.52~73.86|Lonavala~18.75~73.41|Mahabaleshwar~17.92~73.66|Bhandardara~19.54~73.76|Harishchandragad~19.39~73.78|Rajmachi~18.83~73.4|Lonar Lake~19.98~76.51|Ajanta~20.55~75.7|Ellora~20.03~75.18|Nashik~20~73.78|Alibag~18.64~72.87|Tarkarli~16.03~73.49|Kaas Plateau~17.72~73.82|Tadoba~20.21~79.33|Nagpur~21.15~79.09|Ratnagiri~16.99~73.3|Matheran~18.99~73.27"],["Manipur","Imphal~24.81~93.94|Loktak Lake~24.55~93.8|Ukhrul (Shirui)~25.12~94.45|Dzukou Valley~25.55~94.08"],["Meghalaya","Shillong~25.57~91.88|Cherrapunji (Sohra)~25.28~91.73|Dawki~25.18~92.02|Mawlynnong~25.2~91.92|Laitlum~25.45~91.91|Nongriat~25.25~91.67|Tura~25.51~90.22"],["Mizoram","Aizawl~23.73~92.72|Champhai~23.46~93.33|Phawngpui~22.63~93.04|Reiek~23.68~92.6"],["Nagaland","Kohima~25.67~94.11|Dimapur~25.91~93.73|Mokokchung~26.32~94.52|Mon (Longwa)~26.67~95.21|Khonoma~25.65~94.02"],["Odisha","Bhubaneswar~20.3~85.82|Puri~19.81~85.83|Konark~19.89~86.09|Chilika (Satapada)~19.67~85.44|Koraput~18.81~82.71|Daringbadi~19.9~84.13|Simlipal~21.83~86.4|Gopalpur~19.26~84.9|Bhitarkanika~20.72~86.87"],["Puducherry","Puducherry~11.93~79.83|Karaikal~10.93~79.84"],["Punjab","Amritsar~31.63~74.87|Ludhiana~30.9~75.86|Anandpur Sahib~31.24~76.5|Patiala~30.34~76.39|Jalandhar~31.33~75.58"],["Rajasthan","Jaipur~26.91~75.79|Jaisalmer~26.91~70.91|Sam Sand Dunes~26.83~70.51|Khuri Dunes~26.61~70.71|Jodhpur~26.24~73.02|Udaipur~24.58~73.68|Pushkar~26.49~74.55|Bikaner~28.02~73.31|Mount Abu~24.59~72.71|Ranthambore~26.02~76.5|Bundi~25.44~75.64|Chittorgarh~24.89~74.63|Kumbhalgarh~25.15~73.59|Jawai~25.1~73.15|Sambhar Lake~26.91~75.2|Sariska~27.31~76.44|Alsisar~28.3~75.29|Osian~26.72~72.92|Bharatpur~27.22~77.49"],["Sikkim","Gangtok~27.33~88.61|Lachen~27.72~88.56|Lachung~27.69~88.74|Gurudongmar Lake~28.03~88.71|Pelling~27.3~88.24|Yumthang~27.83~88.7|Zuluk~27.25~88.78|Ravangla~27.31~88.36"],["Tamil Nadu","Chennai~13.08~80.27|Ooty~11.41~76.7|Kodaikanal~10.24~77.49|Kanyakumari~8.08~77.55|Dhanushkodi~9.18~79.42|Rameswaram~9.29~79.31|Madurai~9.93~78.12|Thanjavur~10.79~79.14|Mahabalipuram~12.62~80.19|Yelagiri~12.58~78.64|Valparai~10.33~76.95|Yercaud~11.78~78.21|Coimbatore~11.02~76.96|Kavalur Observatory~12.58~78.83"],["Telangana","Hyderabad~17.39~78.49|Warangal~17.97~79.59|Ananthagiri Hills~17.32~77.86|Nagarjuna Sagar~16.58~79.31|Laknavaram~18.15~80.07"],["Tripura","Agartala~23.83~91.28|Unakoti~24.32~92.07|Neermahal~23.5~91.31|Jampui Hills~23.95~92.28"],["Uttar Pradesh","Lucknow~26.85~80.95|Varanasi~25.32~82.99|Agra~27.18~78.02|Mathura (Vrindavan)~27.57~77.7|Ayodhya~26.8~82.2|Prayagraj~25.44~81.85|Dudhwa~28.5~80.65|Noida~28.57~77.32|Chitrakoot~25.2~80.9|Jhansi~25.45~78.57"],["Uttarakhand","Dehradun~30.32~78.03|Rishikesh~30.1~78.3|Mussoorie~30.46~78.07|Nainital~29.39~79.45|Auli~30.53~79.57|Chopta~30.48~79.2|Tungnath~30.49~79.22|Kedarnath~30.73~79.07|Badrinath~30.74~79.49|Valley of Flowers~30.73~79.61|Har Ki Dun~31.15~78.43|Munsiyari~30.07~80.24|Kausani~29.84~79.6|Binsar~29.7~79.75|Mukteshwar~29.47~79.65|Benital~30.19~79.24|Harsil~31.04~78.74|Lansdowne~29.84~78.68|Jim Corbett (Ramnagar)~29.4~79.13|Gangotri~30.99~78.94|Kanatal~30.41~78.35|Adi Kailash (Gunji)~30.18~80.85|Haridwar~29.95~78.16"],["West Bengal","Kolkata~22.57~88.36|Darjeeling~27.04~88.26|Sandakphu~27.11~88|Kalimpong~27.06~88.47|Sundarbans (Gosaba)~22.17~88.8|Digha~21.63~87.51|Shantiniketan~23.68~87.68|Purulia (Ayodhya Hills)~23.2~86.1|Siliguri~26.73~88.4|Mandarmani~21.67~87.7"]];
+const $=x=>document.getElementById(x),K=['i','n','d','c','a','b','h','e','f','s'];let run=false,vid=0,mine=[],busy=false,stats={};
+const mem=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}};
+const B=[
+['Astro','i=23&n=200&d=5&a=20&f=1&s=3200','M mode, manual focus on a bright star. Turn Long Exposure NR off. Lens at its widest.'],
+['Star trails','i=32&n=120&d=5&a=30&f=2.8&s=800','M mode, manual focus on a star. Turn Long Exposure NR off, or trails will have gaps.'],
+['Sunset','i=8&n=450&d=3&a=0.004&b=4&f=8&s=100','M mode, manual focus. Start about 30 min before sunset.'],
+['Sunrise','i=8&n=450&d=3&a=4&b=0.004&f=8&s=100','M mode, manual focus. Start about an hour before sunrise.'],
+['Clouds','i=5&n=300&d=3&a=0.008&f=8&s=100','M mode, manual focus. Works for mountains and landscapes by day.'],
+['Traffic trails','i=4&n=300&d=3&a=2&f=11&s=100','M mode, manual focus, tripod. Best just after sunset.'],
+['Waterfall','i=5&n=20&d=3&a=0.5&f=16&s=100','M mode, tripod. If it is too bright, use an ND filter.'],
+['Crowd','i=2&n=300&d=3&a=0.02&f=5.6&s=1','M mode. Good for markets, festivals and temples.'],
+['Wedding venue','i=3&n=600&d=5&a=0.0125&f=1&s=1','M mode, manual focus. Decor, guests arriving or the dance floor.'],
+['Group photo','i=3&n=5&d=10&a=0.008&f=5.6&s=1','M mode, autofocus. 10 seconds to join in, then 5 photos.'],
+['Indoor','i=5&n=120&d=3&a=0.016667&f=1&s=1','M mode. If LED lights flicker, use 1/50 or 1/100.'],
+['Room HDR','i=6&n=1&d=3&a=0.066667&h=3&e=2&f=8&s=200','M mode, tripod. For hotels, homestays and interiors.']];
+const sec=v=>{v=String(v).trim().replace(',','.').replace(/["s]/g,'');if(!v)return 0;let p=v.split('/');return p.length==2?p[0]/p[1]:+v};
+const show=s=>!s?'':s<0.3?'1/'+Math.round(1/s):String(+s.toFixed(2));
+const dur=s=>{s=Math.round(s);let h=Math.floor(s/3600),m=Math.floor(s%3600/60);return(h?h+'h ':'')+(h||m?m+'m ':'')+s%60+'s'};
+const opt=(id,a)=>$(id).innerHTML=a.map(([v,n])=>`<option value="${v}">${n}</option>`).join('');
+opt('f',[[0,'camera'],[1,'widest'],...[1.4,1.8,2,2.8,3.5,4,5.6,8,11,16,22].map(x=>[x,'f/'+x])]);
+opt('s',[[0,'camera'],[1,'Auto'],...[100,200,400,800,1600,3200,6400,12800].map(x=>[x,x])]);
+function tab(v){vid=v;document.body.classList.remove('v0','v1','v2');document.body.classList.add('v'+v);[0,1,2].forEach(x=>$('t'+x).classList.toggle('on',x==v));if(v==1)$('hint').textContent='Set the camera to Movie mode.';else if(v==0)$('hint').textContent='';if(v==2)stars();calc()}
+function load(q){let o=new URLSearchParams(q),D={i:5,n:300,d:3,c:10,a:0,b:0,h:1,e:2,f:0,s:0};
+K.forEach(k=>{let v=+(o.get(k)??D[k]);$(k).value=k=='a'||k=='b'?show(v):v});$('at').value='';tab(o.get('m')==1?1:0)}
+const num=k=>+(k=='a'||k=='b'?sec($(k).value):String($(k).value).replace(',','.'))||0;
+function text(){let m=vid==1?1:0;return'm='+m+'&'+K.map(k=>k+'='+(k=='d'?wait():num(k)).toFixed(6).replace(/\.?0+$/,'')).join('&')}
+function wait(){let a=$('at').value;if(!a)return num('d');let n=new Date(),x=new Date(),[h,m]=a.split(':');x.setHours(h,m,0,0);let s=(x-n)/1000;return Math.round(s<0?s+86400:s)}
+function calc(){let i=num('i'),n=num('n'),d=wait();$('evr').style.display=$('h').value>1?'':'none';
+let pre=$('at').value?'Starts in '+dur(d)+'. ':'';d=$('at').value?0:d;
+$('calc').textContent=pre+(!n?'Runs until you press Stop':vid==1?'Takes '+dur(d+(n-1)*i+num('c')):n<9?'Takes '+dur(d+(n-1)*i):'Takes '+dur(d+(n-1)*i)+' \u2192 '+(n/25).toFixed(1)+'s video at 25fps')}
+function chips(){$('pre').innerHTML='';[...B,...mine].forEach(([n,q,h],x)=>{let b=document.createElement('button');b.textContent=n;b.disabled=run;
+b.onclick=()=>{load(q);$('hint').textContent=h||(x>=B.length?'Your preset. Long-press it to delete.':'');[...$('pre').children].forEach(c=>c.classList.toggle('on',c==b))};
+if(x>=B.length)b.oncontextmenu=e=>{e.preventDefault();if(confirm('Delete preset "'+n+'"?'))post('/save?name='+encodeURIComponent(n)).then(getMine)};$('pre').append(b)})}
+async function getMine(){try{mine=await(await fetch('/presets')).json()}catch(e){}chips()}
+async function post(u){$('err').textContent='';try{let r=await fetch(u,{method:'POST'});if(!r.ok){$('err').textContent=await r.text();return false}return true}
+catch(e){$('err').textContent='ESP32 not reachable';return false}}
+async function poll(){if(busy||document.hidden)return;busy=true;try{let c=new AbortController(),k=setTimeout(()=>c.abort(),4000),s=stats=await(await fetch('/status',{signal:c.signal})).json();clearTimeout(k);
+let was=run;run=s.run;$('msg').textContent=s.msg;$('cam').className=s.ok?'ok':'';
+$('info').textContent=s.ok?[s.sh,s.f?'f/'+s.f:'',s.iso,s.bat>=0?'Battery '+s.bat+'%':''].filter(Boolean).join('  \u00b7  '):'';
+$('big').textContent=s.taken+(s.n?' / '+s.n:'');
+$('sub').textContent=(s.exp?(s.vid?'Recording':'Exposing'):run?'Next in '+dur(s.next):s.state)+(s.missed?' \u00b7 missed '+s.missed:'')+(run?' \u00b7 you can lock your phone':'');
+$('warn').textContent=s.warn||(s.ok&&s.bat>=0&&s.bat<15?'Camera battery is low':'');
+$('resume').style.display=s.left&&!run?'':'none';$('cont').textContent='Continue interrupted shoot ('+s.left+')';
+$('go').textContent=run?'Stop':'Start';$('go').className=run?'stop':'';
+if(was!=run){K.concat(['at','test','save','apply']).forEach(k=>$(k).disabled=run);chips()}
+}catch(e){$('msg').textContent='Phone is not on Sony-Timer Wi-Fi. A shoot that has started keeps running. Rejoin to see it.';$('cam').className='';$('info').textContent=''}busy=false}
+const go=u=>post(u+'?q='+encodeURIComponent(text())).then(poll);
+[0,1,2].forEach(x=>$('t'+x).onclick=()=>tab(x));K.concat('at').forEach(k=>$(k).oninput=calc);
+$('go').onclick=()=>{if(run)return post('/stop').then(poll);if(vid==2){$('err').textContent='Choose a shoot first, for example Set up Milky Way shoot';return}go('/start')};
+$('test').onclick=()=>go('/test');$('apply').onclick=()=>go('/apply');
+$('cont').onclick=()=>post('/resume').then(poll);$('forget').onclick=()=>post('/discard').then(poll);
+$('save').onclick=()=>{let n=prompt('Preset name');if(n)post('/save?name='+encodeURIComponent(n.trim())+'&q='+encodeURIComponent(text())).then(getMine)};
+const red=v=>{document.body.classList.toggle('night',v);$('night').textContent=v?'Normal screen':'Red night screen';mem('red',v?1:0)};$('night').onclick=()=>red(!document.body.classList.contains('night'));
+$('act').onclick=async()=>{if($('log').textContent){$('log').textContent='';return}try{let l=await(await fetch('/log')).json();
+$('log').innerText=['ESP32 on for '+dur(l.up)+'. Last start: '+l.why,...l.log.reverse().map(([s,m])=>new Date(Date.now()-(l.up-s)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})+'  '+m)].join('\n')}catch(e){$('err').textContent='ESP32 not reachable'}};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){busy=false;poll()}});
+/*ASTRO*/
+const R=Math.PI/180,sn=x=>Math.sin(x*R),cs=x=>Math.cos(x*R),mod=(x,m)=>((x%m)+m)%m,J=t=>t/864e5+2440587.5-2451545;
+function sunPos(d){let g=357.529+.98560028*d,q=280.459+.98564736*d,l=q+1.915*sn(g)+.02*sn(2*g),e=23.439-.00000036*d;return{l:mod(l,360),ra:mod(Math.atan2(cs(e)*sn(l),cs(l))/R,360),dec:Math.asin(sn(e)*sn(l))/R}}
+function moonPos(d){let T=d/36525,L=218.316+481267.8813*T,M=134.963+477198.8676*T,D=297.85+445267.1115*T,S=357.529+35999.0503*T,F=93.272+483202.0175*T,
+l=L+6.289*sn(M)+1.274*sn(2*D-M)+.658*sn(2*D)+.214*sn(2*M)-.186*sn(S)-.114*sn(2*F)+.059*sn(2*D-2*M)+.057*sn(2*D-S-M)+.053*sn(2*D+M)+.046*sn(2*D-S)-.041*sn(S-M)-.035*sn(D)-.03*sn(S+M),
+b=5.128*sn(F)+.281*sn(M+F)+.278*sn(M-F)+.173*sn(2*D-F)+.055*sn(2*D-M+F)+.046*sn(2*D-M-F)+.033*sn(2*D+F),p=.9508+.0518*cs(M)+.0095*cs(2*D-M)+.0078*cs(2*D)+.0028*cs(2*M),e=23.439,
+x=cs(b)*cs(l),y=cs(e)*cs(b)*sn(l)-sn(e)*sn(b),z=sn(e)*cs(b)*sn(l)+cs(e)*sn(b);return{l:mod(l,360),ra:mod(Math.atan2(y,x)/R,360),dec:Math.asin(z)/R,p}}
+function altaz(o,t,la,lo){let h=280.46062+360.98564737*J(t)+lo-o.ra,a=Math.asin(sn(la)*sn(o.dec)+cs(la)*cs(o.dec)*cs(h))/R,z=mod(Math.atan2(-cs(o.dec)*sn(h),sn(o.dec)*cs(la)-cs(o.dec)*cs(h)*sn(la))/R,360);if(o.p)a-=o.p*cs(a);return[a,z]}
+const lit=t=>{let d=J(t),k=mod(moonPos(d).l-sunPos(d).l,360);return[(1-cs(k))/2,k]};
+const CORE={ra:266.4,dec:-29},OB=[['Milky Way core',266.4,-29],['Polaris (north)',37.95,89.26],['Orion Nebula',83.82,-5.39],['Pleiades',56.75,24.12],['Andromeda Galaxy',10.68,41.27],['Sirius',101.29,-16.72]];
+const BR=[[101.29,-16.72],[95.99,-52.7],[213.92,19.18],[279.23,38.78],[79.17,46],[78.63,-8.2],[114.83,5.22],[88.79,7.41],[297.7,8.87],[68.98,16.51],[201.3,-11.16],[247.35,-26.43],[116.33,28.03],[344.41,-29.62],[310.36,45.28],[152.09,11.97],[113.65,31.89],[81.28,6.35],[84.05,-1.2],[85.19,-1.94],[83,-.3],[165.93,61.75],[165.46,56.38],[178.46,53.69],[183.86,57.03],[193.51,55.96],[200.98,54.93],[206.89,49.31],[2.29,59.15],[10.13,56.54],[14.18,60.72],[21.45,60.24],[28.6,63.67],[263.4,-37.1],[264.33,-43],[276.04,-34.38],[283.82,-26.3],[240.08,-22.62],[24.43,-57.24],[219.9,-60.83],[186.65,-63.1],[191.93,-59.69]];
+const gal=l=>{let b=0,d=Math.asin(cs(27.13)*cs(122.93-l))/R,a=192.86+Math.atan2(sn(122.93-l),-sn(27.13)*cs(122.93-l))/R;return{ra:mod(a,360),dec:d}};
+const IST=198e5,noon=s=>Date.parse(s+'T12:00:00Z')-IST,hm=t=>new Date(t+IST).toISOString().slice(11,16),dstr=t=>new Date(t+IST).toLocaleDateString('en-IN',{timeZone:'UTC',weekday:'short',day:'numeric',month:'short',year:'numeric'});
+const DIR=['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'],dir=z=>DIR[Math.round(z/22.5)%16]+' '+Math.round(z)%360+'\u00b0';
+function cross(f,a,b,step,up){let p=f(a);for(let t=a+step;t<=b;t+=step){let q=f(t);if(up?p<0&&q>=0:p>=0&&q<0){let x=t-step,y=t;for(let i=0;i<12;i++){let m=(x+y)/2;(f(m)>=0)==up?y=m:x=m}return y}p=q}return null}
+function nightInfo(n0,la,lo,step=6e5){let S=t=>altaz(sunPos(J(t)),t,la,lo)[0],n1=n0+864e5,o={set:cross(t=>S(t)+.83,n0,n1,step,false),rise:cross(t=>S(t)+.83,n0,n1,step,true),dusk:cross(t=>S(t)+18,n0,n1,step,false),dawn:cross(t=>S(t)+18,n0,n1,step,true)};
+let M=t=>altaz(moonPos(J(t)),t,la,lo)[0]+.4;o.mset=cross(M,n0,n1,step,false);o.mrise=cross(M,n0,n1,step,true);o.lit=lit(n0+432e5);let dk=0,mw=0,best=-90;o.win=[];
+if(o.dusk&&o.dawn)for(let t=o.dusk;t<=o.dawn;t+=step){let a=altaz(CORE,t,la,lo)[0],dark=M(t)<0||o.lit[0]<.08;if(dark)dk+=step;if(a>8){o.core=1;if(dark){mw+=step;o.win.push(t);if(a>best){best=a;o.best=t}}}}
+o.dark=dk;o.mw=mw;o.alt=best;return o}
+let geo,ni,nextJob;const phase=k=>['New moon','Waxing crescent','First quarter','Waxing gibbous','Full moon','Waning gibbous','Last quarter','Waning crescent'][Math.round(k/45)%8];
+function places(){$('pl').innerHTML=geo[$('st').value][1].split('|').map((p,i)=>`<option value="${i}">${p.split('~')[0]}</option>`).join('')}
+const here=()=>{let p=geo[$('st').value][1].split('|')[$('pl').value||0].split('~');return[+p[1],+p[2],p[0]]};
+const maxExp=()=>{let m=sec($('mm').value)||16,s=500/(1.5*m);return[30,25,20,15,13,10,8,6,5,4,3.2,2.5,2,1.6,1.3,1].find(x=>x<=s*1.02)||1};
+function stars(){if(!geo){geo=G;$('st').innerHTML=G.map((g,i)=>`<option value="${i}">${g[0]}</option>`).join('');let s=(mem('place')||'').split('~'),x=G.findIndex(g=>g[0]==s[0]);$('st').value=x<0?G.findIndex(g=>g[0]=='Himachal Pradesh'):x;places();
+let y=geo[$('st').value][1].split('|').findIndex(p=>p.split('~')[0]==s[1]);if(y>=0)$('pl').value=y;if(mem('mm'))$('mm').value=mem('mm');
+$('day').value=new Date(Date.now()+IST-288e5).toISOString().slice(0,10);
+$('st').onchange=()=>{places();calcNight()};$('pl').onchange=$('day').onchange=calcNight;$('mm').oninput=()=>{mem('mm',$('mm').value);verdict()};$('tm').oninput=sky}calcNight()}
+function calcNight(){if(!$('day').value)return;let[la,lo,n]=here();mem('place',geo[$('st').value][0]+'~'+n);ni=nightInfo(noon($('day').value),la,lo);
+let a=ni.set,b=ni.rise,t=ni.best||(a+b)/2,now=Date.now();if(now>a&&now<b)t=now;$('tm').value=(t-a)/(b-a)*100;verdict();sky();
+clearTimeout(nextJob);$('next').textContent='Working it out';let d=noon($('day').value),out=[],k=0;const go=()=>{for(let i=0;i<12&&k<370&&out.length<4;i++,k++){let o=nightInfo(d+k*864e5,la,lo,12e5);if(o.mw>=36e5)out.push([d+k*864e5,o])}
+if(k<370&&out.length<4)nextJob=setTimeout(go,0);else{$('next').innerHTML='';out.forEach(([t,o])=>{let b=document.createElement('button');b.style.cssText='width:100%;margin:4px 0;text-align:left;padding:12px';b.textContent=dstr(t)+'  \u00b7  '+hm(o.win[0])+' to '+hm(o.win[o.win.length-1]);b.onclick=()=>{$('day').value=new Date(t+IST).toISOString().slice(0,10);calcNight();$('verdict').scrollIntoView({behavior:'smooth',block:'center'})};$('next').append(b)});if(!out.length)$('next').textContent='None found in the next year'}};nextJob=setTimeout(go,30)}
+function verdict(){let o=ni,[k,ph]=o.lit,w=o.win,[la,lo]=here(),h;
+if(o.mw>=18e5){let[a,z]=altaz(CORE,o.best,la,lo);h=`<b>Milky Way core visible</b><br>${hm(w[0])} to ${hm(w[w.length-1])}. Best at ${hm(o.best)}, facing ${dir(z)}, ${Math.round(a)}\u00b0 high.`}
+else h=o.core?'<b>Milky Way core is up, but moonlight hides it</b>':'<b>Milky Way core is not up in the dark tonight</b>';
+$('verdict').innerHTML=h+`<br>Fully dark ${hm(o.dusk)} to ${hm(o.dawn)}. Sunset ${hm(o.set)}, sunrise ${hm(o.rise)}.<br>${phase(ph)}, ${Math.round(k*100)}% lit.${o.mrise?' Rises '+hm(o.mrise)+'.':''}${o.mset?' Sets '+hm(o.mset)+'.':''}<br>Longest shutter without trails: <span style="font-weight:700">${show(maxExp())}s</span>.`;
+$('goAstro').textContent=o.mw>=18e5?'Set up Milky Way shoot':'Set up astro shoot'}
+function sky(){let[la,lo]=here(),t=ni.set+(ni.rise-ni.set)*$('tm').value/100;$('clock').textContent=hm(t)+' IST';
+const xy=(a,z)=>{let r=(90-a)/90*96;return[r*sn(z),-r*cs(z)]};let g='<circle r="96" fill="#0b1626" stroke="#4a5560"/><circle r="64" fill="none" stroke="#24303c"/><circle r="32" fill="none" stroke="#24303c"/>';
+for(let l=0;l<360;l+=2){let[a,z]=altaz(gal(l),t,la,lo),c=Math.min(l,360-l);if(a>0){let[x,y]=xy(a,z);g+=`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${c<20?8:4.5}" fill="#c9d4f0" opacity="${c<20?.3:.1}"/>`}}
+BR.forEach(s=>{let[a,z]=altaz({ra:s[0],dec:s[1]},t,la,lo);if(a>0){let[x,y]=xy(a,z);g+=`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="1.1" fill="#fff"/>`}});
+let rows='',lab=[];[...OB.map(o=>[o[0],{ra:o[1],dec:o[2]}]),['Moon',moonPos(J(t))]].forEach(([n,o])=>{let[a,z]=altaz(o,t,la,lo),u=a>0;rows+=`<tr class="${u?'':'dim'}"><td>${n}</td><td>${u?dir(z)+', '+Math.round(a)+'\u00b0 high':'below horizon'}</td></tr>`;
+if(u){let[x,y]=xy(a,z),s=n.split(' (')[0].replace('Milky Way core','Core').replace(' Nebula','').replace(' Galaxy','');let ty=y+3;while(lab.some(q=>Math.abs(q[0]-x)<34&&Math.abs(q[1]-ty)<8))ty+=8;lab.push([x,ty]);
+g+=`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${n=='Moon'?4.5:2.4}" fill="${n=='Moon'?'#ffe9a8':'#ff9b5c'}"/><text x="${(x>45?x-5:x+5).toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="${x>45?'end':'start'}" font-size="8" fill="#fff">${s}</text>`}});
+[['N',0,-103],['E',107,3],['S',0,110],['W',-107,3]].forEach(([c,x,y])=>g+=`<text x="${x}" y="${y}" text-anchor="middle" font-size="10" font-weight="700" fill="#eceef0">${c}</text>`);$('dome').innerHTML=g;$('sky').innerHTML=rows}
+function plan(x,from,to){let p=B[x];load(p[1]);if(x==0){let e=maxExp();$('a').value=show(e);$('i').value=Math.ceil(e+2)}let now=Date.now(),s=from;
+if(s>now&&s-now<864e5){let q=new Date(s+59e3);$('at').value=String(q.getHours()).padStart(2,'0')+':'+String(q.getMinutes()).padStart(2,'0')}
+let len=(to-Math.max(s,now<to?now:s))/1000;if(len>600)$('n').value=Math.floor(len/num('i'));$('hint').textContent=p[2]+(s-now>=864e5?' This is for '+dstr(s)+' at '+hm(s)+'. Set the start time on that day.':'');[...$('pre').children].forEach((c,i)=>c.classList.toggle('on',i==x));calc();scrollTo(0,0)}
+$('goAstro').onclick=()=>{let w=ni.win;ni.mw>=18e5?plan(0,w[0],w[w.length-1]):plan(0,ni.dusk,ni.dawn)};$('goTrail').onclick=()=>plan(1,ni.dusk,Math.min(ni.dawn,ni.dusk+72e5));
+/*END*/
+(async()=>{red(mem('red')==1);let l='';try{l=await(await fetch('/last')).text()}catch(e){}load(l);await getMine();poll();setInterval(poll,1000)})();
+</script></body></html>
+)HTML";
+
+String lastText = "m=0", leftText;       // leftText = interrupted shoot, "done|settings"
+
+const char* bootReason = "power on";
+
+void reply(int code, const char* text) { server.send(code, "text/plain", text); }
+
+// Continues an interrupted shoot from where it was
+const char* resumeRun() {
+  int cut = leftText.indexOf('|');
+  Config c;
+  if (cut < 1 || readConfig(leftText.substring(cut + 1), c)) { leftText = ""; return "Nothing to continue"; }
+  uint32_t done = atoi(leftText.c_str());
+  if (c.shots && done >= c.shots) { leftText = ""; return "That shoot had already finished"; }
+  c.delayS = 0;
+  cfg      = c;
+  runText  = leftText.substring(cut + 1);
+  leftText = "";
+  warnMsg  = "";
+  resumeAt = done;
+  runMsg   = "Starting";
+  running  = true;
+  cmdStart = true;
+  return nullptr;
+}
+
+void handleApply() {
+  if (running) return reply(409, "Already running");
+  if (!linked) return reply(400, "Camera is not connected yet");
+  String q = server.arg("q");
+  Config c;
+  const char* err = cleanText(q, 200, "=&.") ? readConfig(q, c) : "Check the settings";
+  if (err) return reply(400, err);
+  if (c.expA <= 0 && c.fnum <= 0 && !c.iso) return reply(400, "Choose a shutter, aperture or ISO first");
+  cfg      = c;
+  warnMsg  = "";
+  runMsg   = "Sending";
+  running  = true;
+  cmdApply = true;
+  reply(200, "ok");
+}
+
+void handleLog() {
+  String j = String("{\"up\":") + (int)(now64() / 1000) + ",\"why\":\"" + bootReason + "\",\"log\":[";
+  std::lock_guard<std::mutex> hold(logLock);
+  for (int i = logCount > 40 ? logCount - 40 : 0, n = 0; i < logCount; i++, n++) {
+    if (n) j += ",";
+    j += String("[") + (int)logLines[i % 40].at + ",\"" + logLines[i % 40].text + "\"]";
+  }
+  server.send(200, "application/json", j + "]}");
+}
+
+void handleRun(bool test) {
+  if (running) return reply(409, "Already running");
+  String q = server.arg("q");
+  Config c;
+  if (!cleanText(q, 200, "=&.")) return reply(400, "Check the settings");
+  const char* err = readConfig(q, c);
+  if (!err) err = checkAgainstCamera(c);
+  if (err) return reply(400, err);
+  if (test && c.video) return reply(400, "Test shot is for photos");
+  cfg = c;
+  warnMsg = "";
+  runText = q;
+  resumeAt = 0;
+  leftText = "";
+  if (!test) prefs.remove("run");
+  if (q != lastText) { lastText = q; prefs.putString("last", q); }
+  runMsg  = "Starting";
+  running = true;
+  if (test) cmdTest = true; else cmdStart = true;
+  reply(200, "ok");
+}
+
+const int SLOTS = 8;
+
+void handleSave() {
+  String name = server.arg("name"), q = server.arg("q");
+  Config c;
+  if (!name.length() || !cleanText(name, 20, " -")) return reply(400, "Use up to 20 letters and numbers for the name");
+  if (q.length()) {
+    const char* err = cleanText(q, 200, "=&.") ? readConfig(q, c) : "Check the settings";
+    if (err) return reply(400, err);
+  }
+  int slot = -1;
+  for (int i = 0; i < SLOTS; i++) {
+    String s = prefs.getString((String("p") + i).c_str(), "");
+    if (s.startsWith(name + "|")) { slot = i; break; }
+    if (!s.length() && slot < 0) slot = i;
+  }
+  if (slot < 0) return reply(400, "All 8 preset slots are full. Long-press one to delete it");
+  prefs.putString((String("p") + slot).c_str(), q.length() ? name + "|" + q : String(""));
+  reply(200, "ok");
+}
+
+void handlePresets() {
+  String j = "[";
+  for (int i = 0; i < SLOTS; i++) {
+    String s = prefs.getString((String("p") + i).c_str(), "");
+    int cut = s.indexOf('|');
+    if (cut < 1) continue;
+    if (j.length() > 1) j += ",";
+    j += "[\"" + s.substring(0, cut) + "\",\"" + s.substring(cut + 1) + "\"]";
+  }
+  server.send(200, "application/json", j + "]");
+}
+
+void handleStatus() {
+  char j[620], sh[24] = "", f[12] = "", iso[20] = "";
+  char left[24] = "";
+  int cut = leftText.indexOf('|');
+  if (cut > 0) snprintf(left, sizeof left, "%s done", leftText.substring(0, cut).c_str());
+  std::lock_guard<std::mutex> hold(camLock);
+  if (linked) {
+    double s = speedSeconds(cam.shutter);
+    if (s == 0) strcpy(sh, "BULB");
+    else if (s > 0 && s < 0.3) snprintf(sh, sizeof sh, "1/%d", (int)round(1 / s));
+    else if (s > 0) snprintf(sh, sizeof sh, "%gs", s);
+    if (cam.fnum > 0 && cam.fnum < 9999) snprintf(f, sizeof f, "%g", cam.fnum / 100.0);
+    uint32_t v = cam.iso & 0xFFFFFF;
+    if (v == 0xFFFFFF) strcpy(iso, "ISO Auto");
+    else if (v) snprintf(iso, sizeof iso, "ISO %u", (unsigned)v);
+  }
+  int64_t wait = (int64_t)(nextAt - now64());
+  snprintf(j, sizeof j,
+    "{\"ok\":%s,\"msg\":\"%s\",\"run\":%s,\"exp\":%s,\"vid\":%s,\"state\":\"%s\",\"taken\":%u,\"missed\":%u,\"n\":%u,"
+    "\"next\":%d,\"sh\":\"%s\",\"f\":\"%s\",\"iso\":\"%s\",\"bat\":%d,\"warn\":\"%s\",\"left\":\"%s\"}",
+    linked ? "true" : "false", linkMsg, running ? "true" : "false", exposing ? "true" : "false",
+    cfg.video ? "true" : "false", runMsg, (unsigned)taken, (unsigned)missed, (unsigned)cfg.shots,
+    wait > 0 ? (int)((wait + 999) / 1000) : 0, sh, f, iso, linked ? cam.battery : -1, warnMsg, left);
+  server.send(200, "application/json", j);
+}
+
+// ================= SETUP =================
+
+void onLeave(WiFiEvent_t, WiFiEventInfo_t) { note("A device left the Wi-Fi"); }
+
+void onLease(WiFiEvent_t, WiFiEventInfo_t info) {
+  note("A device joined the Wi-Fi");
+  uint32_t ip = info.wifi_ap_staipassigned.ip.addr;
+  for (int i = 0; i < 6; i++) if (leases[i] == ip) return;
+  leases[leasePos] = ip;
+  leasePos = (leasePos + 1) % 6;
+}
+
+void setup() {
+  Serial.begin(115200);
+  if (LED_PIN >= 0) pinMode(LED_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  prefs.begin("wifitimer", false);
+  if (prefs.getBytes("guid", guid, 16) != 16) {              // this remote's identity for pairing
+    for (int i = 0; i < 16; i++) guid[i] = esp_random();
+    prefs.putBytes("guid", guid, 16);
+  }
+  lastText = prefs.getString("last", "m=0");
+  if (readConfig(lastText, cfg)) { cfg = Config(); lastText = "m=0"; }
+
+  // Crash or voltage dip: carry on by itself. Switched off and on: ask on the phone page.
+  leftText = prefs.getString("run", "");
+  esp_reset_reason_t why = esp_reset_reason();
+  bool crashed = why == ESP_RST_BROWNOUT || why == ESP_RST_PANIC || why == ESP_RST_TASK_WDT || why == ESP_RST_INT_WDT || why == ESP_RST_WDT;
+  if (why == ESP_RST_BROWNOUT) bootReason = "power dipped too low, use a better cable or power bank";
+  else if (crashed) bootReason = "restarted after an error";
+  if (crashed && leftText.length()) resumeRun();
+  note("ESP32 started");
+
+  WiFi.persistent(false);
+  WiFi.onEvent(onLease, ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED);
+  WiFi.onEvent(onLeave, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_NAME, WIFI_PASS, WIFI_CHANNEL, 0, 4);
+  WiFi.setSleep(false);                                      // full speed, no radio naps
+
+  server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", PAGE); });
+  server.on("/status", HTTP_GET, handleStatus);
+  server.on("/last", HTTP_GET, [] { server.send(200, "text/plain", lastText); });
+  server.on("/presets", HTTP_GET, handlePresets);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/start", HTTP_POST, [] { handleRun(false); });
+  server.on("/test", HTTP_POST, [] { handleRun(true); });
+  server.on("/stop", HTTP_POST, [] { cmdStop = true; reply(200, "ok"); });
+  server.on("/apply", HTTP_POST, handleApply);
+  server.on("/log", HTTP_GET, handleLog);
+  server.on("/resume", HTTP_POST, [] {
+    if (running) return reply(409, "Already running");
+    const char* err = resumeRun();
+    reply(err ? 400 : 200, err ? err : "ok");
+  });
+  server.on("/discard", HTTP_POST, [] { leftText = ""; prefs.remove("run"); reply(200, "ok"); });
+  server.onNotFound([] { reply(404, "Not found"); });
+  server.begin();
+
+  xTaskCreate(cameraTask, "camera", 8192, nullptr, 3, nullptr);
+  Serial.printf("Join Wi-Fi '%s', then open http://%s\n", WIFI_NAME, WiFi.softAPIP().toString().c_str());
+}
+
+void loop() {
+  static bool     pressed = false;
+  static uint32_t changed = 0;
+  server.handleClient();
+  bool now = digitalRead(BUTTON_PIN) == LOW;                 // BOOT button: start / stop
+  if (now != pressed && millis() - changed > 50) {
+    changed = millis();
+    pressed = now;
+    if (pressed) { if (running) cmdStop = true; else { runText = lastText; cmdStart = true; } }
+  }
+  delay(1);
+}
